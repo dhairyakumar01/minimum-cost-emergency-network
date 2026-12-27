@@ -37,9 +37,14 @@ from backend.services.routing_service import (
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 
 _SCENARIO_DB_LOCK = threading.Lock()
-_SCENARIO_TABLE_INITIALIZED = False
+_SCENARIO_TABLE_INITIALIZED_PATH: Optional[str] = None
 
 def _resolve_scenario_db_path() -> Path:
+    override = os.getenv("SCENARIO_DB_PATH")
+    if override:
+        target = Path(override)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
     is_serverless = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
     if is_serverless:
         target = Path("/tmp/scenarios.db")
@@ -66,7 +71,10 @@ def _resolve_scenario_db_path() -> Path:
 
 DB_PATH = _resolve_scenario_db_path()
 
-# Fuel rates per kilometer (assumed project parameters)
+# Fuel rates per kilometer (illustrative project assumptions for the Flask API).
+# NOTE: src/transportation_cost.py (used by the Streamlit app) defines a separate
+# diesel-price-derived model (₹12.50 hospital, ₹10.00 police, ₹42.00 fire).
+# Preserved here for API backward compatibility; surfaced transparently in /api/methodology/manifest.
 ASSUMED_FUEL_RATES = {
     "hospital_clinic": 12.50,
     "police": 6.25,
@@ -75,7 +83,7 @@ ASSUMED_FUEL_RATES = {
 
 
 def get_scenario_db() -> sqlite3.Connection:
-    global _SCENARIO_TABLE_INITIALIZED
+    global _SCENARIO_TABLE_INITIALIZED_PATH
     target_path = _resolve_scenario_db_path()
     try:
         target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -90,9 +98,10 @@ def get_scenario_db() -> sqlite3.Connection:
     except Exception:
         pass
 
-    if not _SCENARIO_TABLE_INITIALIZED:
+    target_str = str(target_path.resolve())
+    if _SCENARIO_TABLE_INITIALIZED_PATH != target_str:
         with _SCENARIO_DB_LOCK:
-            if not _SCENARIO_TABLE_INITIALIZED:
+            if _SCENARIO_TABLE_INITIALIZED_PATH != target_str:
                 with conn:
                     conn.execute("""
                         CREATE TABLE IF NOT EXISTS scenarios (
@@ -121,7 +130,7 @@ def get_scenario_db() -> sqlite3.Connection:
                         conn.execute("ALTER TABLE scenarios ADD COLUMN cache_key TEXT")
                     if "incident_category" not in cols:
                         conn.execute("ALTER TABLE scenarios ADD COLUMN incident_category TEXT DEFAULT 'Medical Emergency'")
-                _SCENARIO_TABLE_INITIALIZED = True
+                _SCENARIO_TABLE_INITIALIZED_PATH = target_str
     return conn
 
 
@@ -247,14 +256,22 @@ def extract_tree_paths_and_stretch(
         cum_w = weight_map.get(v, None)
         parent = parent_map.get(v, None)
 
-        # Direct measurement from facility to incident
+        # Direct measurement from facility to incident (one-way) and reverse (symmetric round-trip)
         direct_fwd = directed_measurements.get((v, incident_id))
+        direct_rev = directed_measurements.get((incident_id, v))
         direct_time_ds = direct_fwd.get("duration_ds") if direct_fwd else None
         direct_dist_dm = direct_fwd.get("distance_dm") if direct_fwd else None
+        direct_roundtrip_ds = (
+            direct_fwd["duration_ds"] + direct_rev["duration_ds"]
+            if direct_fwd and direct_rev
+            else None
+        )
 
+        # Match units: cum_w sums symmetric round-trip edge weights (s_t_ds = fwd + rev).
+        # Compare against direct_roundtrip_ds so a direct 1-hop edge has stretch_ratio == 1.0.
         stretch = None
-        if in_tree and direct_time_ds and direct_time_ds > 0 and cum_w is not None:
-            stretch = round(cum_w / direct_time_ds, 3)
+        if in_tree and direct_roundtrip_ds and direct_roundtrip_ds > 0 and cum_w is not None:
+            stretch = round(cum_w / direct_roundtrip_ds, 3)
 
         telemetry.append({
             "facility_id": v,
@@ -264,6 +281,7 @@ def extract_tree_paths_and_stretch(
             "tree_path": path,
             "cumulative_tree_weight": cum_w,
             "direct_travel_time_ds": direct_time_ds,
+            "direct_roundtrip_time_ds": direct_roundtrip_ds,
             "direct_road_distance_dm": direct_dist_dm,
             "stretch_ratio": stretch,
         })
@@ -314,11 +332,12 @@ def execute_scenario_pipeline(
                 cached_res["scenario_id"] = scenario_id
                 cached_res["cache_provenance"] = "CACHE_HIT"
                 cached_res["summary"]["from_cache"] = True
-                with conn:
-                    conn.execute(
-                        "UPDATE scenarios SET status=?, stage_index=9, stage_name='Completed (Cached)', result_json=?, incident_category=? WHERE scenario_id=?",
-                        (cached_row["status"], json.dumps(cached_res), incident_category, scenario_id)
-                    )
+                with _SCENARIO_DB_LOCK:
+                    with conn:
+                        conn.execute(
+                            "UPDATE scenarios SET status=?, stage_index=9, stage_name='Completed (Cached)', result_json=?, incident_category=? WHERE scenario_id=?",
+                            (cached_row["status"], json.dumps(cached_res), incident_category, scenario_id)
+                        )
                 return
 
         # Stage 1: Validate Incident Location
@@ -399,11 +418,12 @@ def execute_scenario_pipeline(
         measurements_result = get_pairwise_measurements(graph_points)
 
         if measurements_result["status"] != "COMPLETED":
-            with conn:
-                conn.execute(
-                    "UPDATE scenarios SET status='BLOCKED', stage_name='Routing Service Offline', error_message=? WHERE scenario_id=?",
-                    (measurements_result.get("reason", "OSRM offline"), scenario_id)
-                )
+            with _SCENARIO_DB_LOCK:
+                with conn:
+                    conn.execute(
+                        "UPDATE scenarios SET status='BLOCKED', stage_name='Routing Service Offline', error_message=? WHERE scenario_id=?",
+                        (measurements_result.get("reason", "OSRM offline"), scenario_id)
+                    )
             return
 
         directed_measurements = measurements_result["directed_measurements"]
@@ -463,44 +483,51 @@ def execute_scenario_pipeline(
         mst_prim_time = prim_mst(vertex_ids, time_edges, start_vertex="incident_0", track_trace=True)
         mst_prim_dist = prim_mst(vertex_ids, dist_edges, start_vertex="incident_0", track_trace=True)
 
+        tradeoff_summary = None
         if selected_algorithm == "prim":
             if optimization_mode == "distance":
                 selected_mst_res = mst_prim_dist
             elif optimization_mode == "compromise":
-                tradeoff = compute_compromise_tradeoff_sweep(vertex_ids, time_edges)
-                match_point = next((p for p in tradeoff["tradeoff_points"] if p["k"] == k_param), tradeoff["tradeoff_points"][5])
-                selected_mst_res = {
-                    "algorithm": "prim_compromise",
-                    "mst_edges": match_point["edges"],
-                    "edge_count": match_point["edge_count"],
-                    "total_integer_weight": match_point["tree_time_ds"],
-                    "is_connected": mst_prim_time["is_connected"],
-                    "num_components": mst_prim_time["num_components"],
-                    "components": mst_prim_time["components"],
-                    "trace": mst_prim_time.get("trace"),
-                    "compromise_point": match_point,
-                    "tradeoff_sweep": tradeoff,
-                }
+                tradeoff_summary = compute_compromise_tradeoff_sweep(vertex_ids, time_edges)
+                if tradeoff_summary.get("status") == "COMPUTED" and tradeoff_summary.get("tradeoff_points"):
+                    match_point = next((p for p in tradeoff_summary["tradeoff_points"] if p["k"] == k_param), tradeoff_summary["tradeoff_points"][5])
+                    selected_mst_res = {
+                        "algorithm": "prim_compromise",
+                        "mst_edges": match_point["edges"],
+                        "edge_count": match_point["edge_count"],
+                        "total_integer_weight": match_point["tree_time_ds"],
+                        "is_connected": mst_prim_time["is_connected"],
+                        "num_components": mst_prim_time["num_components"],
+                        "components": mst_prim_time["components"],
+                        "trace": mst_prim_time.get("trace"),
+                        "compromise_point": match_point,
+                        "tradeoff_sweep": tradeoff_summary,
+                    }
+                else:
+                    selected_mst_res = mst_prim_time
             else:
                 selected_mst_res = mst_prim_time
         else:
             if optimization_mode == "distance":
                 selected_mst_res = mst_kruskal_dist
             elif optimization_mode == "compromise":
-                tradeoff = compute_compromise_tradeoff_sweep(vertex_ids, time_edges)
-                match_point = next((p for p in tradeoff["tradeoff_points"] if p["k"] == k_param), tradeoff["tradeoff_points"][5])
-                selected_mst_res = {
-                    "algorithm": "kruskal_compromise",
-                    "mst_edges": match_point["edges"],
-                    "edge_count": match_point["edge_count"],
-                    "total_integer_weight": match_point["tree_time_ds"],
-                    "is_connected": mst_kruskal_time["is_connected"],
-                    "num_components": mst_kruskal_time["num_components"],
-                    "components": mst_kruskal_time["components"],
-                    "trace": mst_kruskal_time.get("trace"),
-                    "compromise_point": match_point,
-                    "tradeoff_sweep": tradeoff,
-                }
+                tradeoff_summary = compute_compromise_tradeoff_sweep(vertex_ids, time_edges)
+                if tradeoff_summary.get("status") == "COMPUTED" and tradeoff_summary.get("tradeoff_points"):
+                    match_point = next((p for p in tradeoff_summary["tradeoff_points"] if p["k"] == k_param), tradeoff_summary["tradeoff_points"][5])
+                    selected_mst_res = {
+                        "algorithm": "kruskal_compromise",
+                        "mst_edges": match_point["edges"],
+                        "edge_count": match_point["edge_count"],
+                        "total_integer_weight": match_point["tree_time_ds"],
+                        "is_connected": mst_kruskal_time["is_connected"],
+                        "num_components": mst_kruskal_time["num_components"],
+                        "components": mst_kruskal_time["components"],
+                        "trace": mst_kruskal_time.get("trace"),
+                        "compromise_point": match_point,
+                        "tradeoff_sweep": tradeoff_summary,
+                    }
+                else:
+                    selected_mst_res = mst_kruskal_time
             else:
                 selected_mst_res = mst_kruskal_time
 
@@ -508,8 +535,23 @@ def execute_scenario_pipeline(
         update_stage(6, "Validating Optimality & Cycle Property")
         active_edges = selected_mst_res["mst_edges"]
         struct_val = validate_mst_structural(vertex_ids, active_edges)
-        oracle = LCABinaryLiftingOracle(vertex_ids, active_edges, weight_key="weight")
-        eval_edges = time_edges if optimization_mode == "time" else dist_edges
+        if optimization_mode == "compromise" and tradeoff_summary and tradeoff_summary.get("status") == "COMPUTED":
+            # Validate compromise MST against the exact integer compromise objective N_e
+            t_star = tradeoff_summary["t_star_ds"]
+            d_star = tradeoff_summary["d_star_dm"]
+            k_eff = selected_mst_res["compromise_point"]["k"]
+            eval_edges = [
+                dict(e, compromise_weight=k_eff * int(e["duration_ds"]) * d_star + (10 - k_eff) * int(e["distance_dm"]) * t_star)
+                for e in time_edges
+            ]
+            eval_weight_key = "compromise_weight"
+        elif optimization_mode == "distance":
+            eval_edges = dist_edges
+            eval_weight_key = "weight"
+        else:
+            eval_edges = time_edges
+            eval_weight_key = "weight"
+        oracle = LCABinaryLiftingOracle(vertex_ids, active_edges, weight_key=eval_weight_key)
         optimality_cert = oracle.verify_cycle_property(eval_edges, active_edges)
 
         # Stage 7: Direct Dispatch Ranking (Independent of MST)
@@ -574,9 +616,15 @@ def execute_scenario_pipeline(
         common_facs = [r["facility_id"] for r in dispatch_rows]
         dispatch_ranks = [r["rank"] for r in dispatch_rows]
         telemetry_by_id = {t["facility_id"]: t for t in net_pos["node_telemetry"]}
-        tree_hops = [telemetry_by_id.get(f_id, {}).get("hops", 999) or 999 for f_id in common_facs]
+        tree_hops = [
+            telemetry_by_id[f_id]["hops"]
+            if f_id in telemetry_by_id and telemetry_by_id[f_id].get("hops") is not None
+            else 999
+            for f_id in common_facs
+        ]
         kendall_tau = calculate_kendall_tau_b(dispatch_ranks, tree_hops)
-        tradeoff_summary = compute_compromise_tradeoff_sweep(vertex_ids, time_edges)
+        if tradeoff_summary is None:
+            tradeoff_summary = compute_compromise_tradeoff_sweep(vertex_ids, time_edges)
 
         num_comps = selected_mst_res["num_components"]
         comps_dict = selected_mst_res["components"]
@@ -681,20 +729,22 @@ def execute_scenario_pipeline(
             },
         }
 
-        with conn:
-            conn.execute(
-                "UPDATE scenarios SET status=?, stage_index=9, stage_name='Completed', result_json=?, cache_key=? WHERE scenario_id=?",
-                (scenario_result["status"], json.dumps(scenario_result), cache_key, scenario_id)
-            )
+        with _SCENARIO_DB_LOCK:
+            with conn:
+                conn.execute(
+                    "UPDATE scenarios SET status=?, stage_index=9, stage_name='Completed', result_json=?, cache_key=? WHERE scenario_id=?",
+                    (scenario_result["status"], json.dumps(scenario_result), cache_key, scenario_id)
+                )
 
     except Exception as e:
         import traceback
         err_str = f"{str(e)}\n{traceback.format_exc()}"
-        with conn:
-            conn.execute(
-                "UPDATE scenarios SET status='FAILED', stage_name='Failed', error_message=? WHERE scenario_id=?",
-                (err_str, scenario_id)
-            )
+        with _SCENARIO_DB_LOCK:
+            with conn:
+                conn.execute(
+                    "UPDATE scenarios SET status='FAILED', stage_name='Failed', error_message=? WHERE scenario_id=?",
+                    (err_str, scenario_id)
+                )
     finally:
         conn.close()
 
@@ -718,12 +768,13 @@ def create_and_run_scenario(
         incident_lat, incident_lon, agency, radius_km, optimization_mode, k_param, incident_category, algorithm=algorithm
     )
     conn = get_scenario_db()
-    with conn:
-        conn.execute("""
-            INSERT INTO scenarios 
-            (scenario_id, created_at, status, stage_index, stage_name, incident_lat, incident_lon, incident_label, agency, radius_km, optimization_mode, k_param, cache_key, incident_category)
-            VALUES (?, datetime('now'), 'PENDING', 0, 'Initializing Scenario', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """, (scenario_id, incident_lat, incident_lon, incident_label, agency, radius_km, optimization_mode, k_param, cache_key, incident_category))
+    with _SCENARIO_DB_LOCK:
+        with conn:
+            conn.execute("""
+                INSERT INTO scenarios
+                (scenario_id, created_at, status, stage_index, stage_name, incident_lat, incident_lon, incident_label, agency, radius_km, optimization_mode, k_param, cache_key, incident_category)
+                VALUES (?, datetime('now'), 'PENDING', 0, 'Initializing Scenario', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (scenario_id, incident_lat, incident_lon, incident_label, agency, radius_km, optimization_mode, k_param, cache_key, incident_category))
     conn.close()
 
     if async_mode:

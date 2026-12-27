@@ -1,5 +1,6 @@
 """Data service for loading, caching, and querying emergency network datasets."""
 import csv
+import hashlib
 import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
@@ -17,6 +18,25 @@ class DataService:
         self._facilities_by_id: Optional[Dict[str, Dict[str, Any]]] = None
         self._facilities_by_agency: Optional[Dict[str, List[Dict[str, Any]]]] = None
         self._global_mst_cache: Dict[str, Dict[str, Any]] = {}
+        self._dataset_sha256: Optional[str] = None
+        self._dataset_sig: Optional[Tuple[int, int]] = None
+        self._skipped_invalid_rows: int = 0
+
+    @property
+    def dataset_sha256(self) -> Optional[str]:
+        """Return SHA-256 hex digest of the facilities CSV, cached by (mtime_ns, size)."""
+        csv_path = self.config.FACILITIES_CSV
+        if not csv_path.exists():
+            return None
+        stat = csv_path.stat()
+        sig = (stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            if self._dataset_sha256 is not None and self._dataset_sig == sig:
+                return self._dataset_sha256
+            digest = hashlib.sha256(csv_path.read_bytes()).hexdigest()
+            self._dataset_sha256 = digest
+            self._dataset_sig = sig
+            return digest
 
     def normalize_agency(self, agency_str: Optional[str]) -> Optional[str]:
         """Normalize an agency query string to its canonical key."""
@@ -47,6 +67,7 @@ class DataService:
             facilities = []
             by_id = {}
             by_agency = {k: [] for k in self.config.AGENCY_CANONICAL.keys()}
+            skipped_invalid = 0
 
             with open(csv_path, mode="r", encoding="utf-8-sig", errors="replace") as f:
                 reader = csv.DictReader(f)
@@ -60,15 +81,17 @@ class DataService:
                     f_id = row["facility_id"].strip()
                     f_name = row["facility_name"].strip() or f_id
                     f_type = row["facility_type"].strip()
-                    
+
                     try:
                         lat = float(row["latitude"])
                         lon = float(row["longitude"])
                     except (ValueError, TypeError):
+                        skipped_invalid += 1
                         continue  # Skip unparseable coordinates safely
 
-                    # Ensure coordinates are within valid geographic bounds
+                    # Ensure coordinates are finite and within valid geographic bounds
                     if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                        skipped_invalid += 1
                         continue
 
                     canonical_agency = self.config.AGENCY_ALIASES.get(f_type.lower(), "hospital")
@@ -90,6 +113,7 @@ class DataService:
             self._facilities = facilities
             self._facilities_by_id = by_id
             self._facilities_by_agency = by_agency
+            self._skipped_invalid_rows = skipped_invalid
             return self._facilities
 
     def get_facilities(
@@ -168,6 +192,7 @@ class DataService:
             "version": self.config.VERSION,
             "dataset_available": csv_exists,
             "facilities_count": fac_count,
+            "skipped_invalid_rows": self._skipped_invalid_rows,
             "agency_breakdown": agency_breakdown,
             "ready": csv_exists and fac_count > 0,
             "environment": self.config.ENV,

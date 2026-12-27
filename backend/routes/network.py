@@ -96,12 +96,12 @@ def get_mst_execution_trace():
             },
         }), 404
 
-    except Exception as e:
+    except Exception:
         return jsonify({
             "success": False,
             "error": {
                 "code": "SIMULATOR_TRACE_ERROR",
-                "message": str(e),
+                "message": "An unexpected error occurred while generating the algorithm trace.",
             },
         }), 500
 
@@ -140,12 +140,12 @@ def get_mst_comparison():
             },
         }), 400
 
-    except Exception as e:
+    except Exception:
         return jsonify({
             "success": False,
             "error": {
                 "code": "COMPARISON_ERROR",
-                "message": str(e),
+                "message": "An unexpected error occurred while generating the algorithm comparison.",
             },
         }), 500
 

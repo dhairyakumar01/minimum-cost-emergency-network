@@ -1,15 +1,30 @@
 """MST algorithms for facility locations; edge weights are Haversine km."""
-import math, heapq
+import math, heapq, numbers
 from itertools import combinations
 import pandas as pd
 EARTH_KM = 6371.0088
 REQUIRED = {'facility_id','facility_name','facility_type','latitude','longitude'}
 
-def haversine_km(lat1, lon1, lat2, lon2):
-    p1,p2=math.radians(lat1),math.radians(lat2)
-    dp=math.radians(lat2-lat1); dl=math.radians(lon2-lon1)
-    a=math.sin(dp/2)**2+math.cos(p1)*math.cos(p2)*math.sin(dl/2)**2
-    return 2*EARTH_KM*math.asin(min(1,math.sqrt(a)))
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Spherical Haversine great-circle distance in kilometres (R = 6371.0088 km).
+
+    Validates that all coordinates are finite and within WGS-84 degree bounds
+    so invalid inputs raise ValueError instead of silently clamping NaN.
+    """
+    vals = (lat1, lon1, lat2, lon2)
+    if not all(isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vals):
+        raise ValueError(f"Coordinates must be finite numbers, got {vals}.")
+    lat1, lon1, lat2, lon2 = (float(v) for v in vals)
+    if not (-90.0 <= lat1 <= 90.0 and -90.0 <= lat2 <= 90.0):
+        raise ValueError(f"Latitude must be within [-90, 90], got lat1={lat1}, lat2={lat2}.")
+    if not (-180.0 <= lon1 <= 180.0 and -180.0 <= lon2 <= 180.0):
+        raise ValueError(f"Longitude must be within [-180, 180], got lon1={lon1}, lon2={lon2}.")
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp = math.radians(lat2 - lat1)
+    dl = math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    a_clamped = min(1.0, max(0.0, a))
+    return 2.0 * EARTH_KM * math.asin(math.sqrt(a_clamped))
 
 def load_facilities(path):
     df=pd.read_csv(path)

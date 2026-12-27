@@ -6,6 +6,7 @@ cycle-property validation, and compromise multi-objective optimization.
 """
 import heapq
 import math
+import numbers
 from typing import Dict, Any, List, Tuple, Optional, Set
 
 
@@ -15,12 +16,24 @@ def round_half_up(val: float) -> int:
 
 
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Spherical Haversine distance in kilometers (R = 6,371.0088 km)."""
+    """Spherical Haversine distance in kilometers (R = 6,371.0088 km).
+
+    Validates that coordinates are finite and within WGS-84 degree bounds
+    so invalid inputs raise ValueError instead of silently clamping NaN to 0.0.
+    """
+    vals = (lat1, lon1, lat2, lon2)
+    if not all(isinstance(v, numbers.Real) and not isinstance(v, bool) and math.isfinite(float(v)) for v in vals):
+        raise ValueError(f"Coordinates must be finite numbers, got {vals}.")
+    lat1, lon1, lat2, lon2 = (float(v) for v in vals)
+    if not (-90.0 <= lat1 <= 90.0 and -90.0 <= lat2 <= 90.0):
+        raise ValueError(f"Latitude must be within [-90, 90], got lat1={lat1}, lat2={lat2}.")
+    if not (-180.0 <= lon1 <= 180.0 and -180.0 <= lon2 <= 180.0):
+        raise ValueError(f"Longitude must be within [-180, 180], got lon1={lon1}, lon2={lon2}.")
     phi1, phi2 = math.radians(lat1), math.radians(lat2)
     dphi = phi2 - phi1
     dlam = math.radians(lon2 - lon1)
     a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
-    # Clamp a into [0, 1] to guard against floating-point inaccuracies
+    # Clamp a into [0, 1] to guard against tiny floating-point overshoot (>1.0)
     a_clamped = min(1.0, max(0.0, a))
     return 2.0 * 6371.0088 * math.asin(math.sqrt(a_clamped))
 

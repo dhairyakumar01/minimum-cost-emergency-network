@@ -127,13 +127,12 @@ def get_vehicle_rate_data(category: str) -> Dict[str, Any]:
     return VEHICLE_RATES.get(norm, VEHICLE_RATES["hospital"])
 
 
+from src.mst_network import haversine_km as _canonical_haversine_km
+
+
 def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Calculate great-circle spherical distance in kilometers."""
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = phi2 - phi1
-    dlambda = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2.0) ** 2
-    return 2.0 * 6371.0088 * math.asin(min(1.0, math.sqrt(a)))
+    """Calculate great-circle spherical distance in kilometers (delegates to canonical implementation)."""
+    return _canonical_haversine_km(lat1, lon1, lat2, lon2)
 
 
 def _load_route_cache() -> Dict[str, Any]:

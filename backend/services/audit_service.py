@@ -6,21 +6,24 @@ and computes cryptographic dataset provenance.
 """
 import hashlib
 import math
+import threading
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional, Tuple
+
+from backend.services.graph_engine import haversine_km
 
 DATA_DIR = Path(__file__).resolve().parent.parent.parent / "data"
 FACILITIES_CSV = DATA_DIR / "processed" / "emergency_facilities.csv"
 EARTH_RADIUS_M = 6371008.8  # Earth radius in meters
 
+_AUDIT_LOCK = threading.Lock()
+_AUDIT_CACHE: Optional[Dict[str, Any]] = None
+_AUDIT_CACHE_SIG: Optional[Tuple[int, int]] = None
+
 
 def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """Spherical Haversine distance in meters."""
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
-    dphi = phi2 - phi1
-    dlam = math.radians(lon2 - lon1)
-    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
-    return 2.0 * EARTH_RADIUS_M * math.asin(min(1.0, math.sqrt(a)))
+    """Spherical Haversine distance in meters (delegates to validated haversine_km)."""
+    return haversine_km(lat1, lon1, lat2, lon2) * 1000.0
 
 
 def normalize_agency(source_type: str) -> str:
@@ -35,8 +38,13 @@ def normalize_agency(source_type: str) -> str:
     return "hospital_clinic"
 
 
-def audit_facilities_dataset() -> Dict[str, Any]:
-    """Execute complete mathematical and provenance audit of the facilities dataset."""
+def audit_facilities_dataset(force_refresh: bool = False) -> Dict[str, Any]:
+    """Execute complete mathematical and provenance audit of the facilities dataset.
+
+    Cached in memory keyed by file (mtime_ns, size) to avoid recomputing the
+    O(N^2) proximity audit (~2.1s for N=1,255) on every API request.
+    """
+    global _AUDIT_CACHE, _AUDIT_CACHE_SIG
     if not FACILITIES_CSV.exists():
         return {
             "status": "MISSING_DATASET",
@@ -44,6 +52,12 @@ def audit_facilities_dataset() -> Dict[str, Any]:
             "sha256": None,
             "total_records": 0,
         }
+
+    stat = FACILITIES_CSV.stat()
+    sig = (stat.st_mtime_ns, stat.st_size)
+    with _AUDIT_LOCK:
+        if not force_refresh and _AUDIT_CACHE is not None and _AUDIT_CACHE_SIG == sig:
+            return dict(_AUDIT_CACHE)
 
     # Compute SHA-256 hash
     with open(FACILITIES_CSV, "rb") as f:
@@ -136,7 +150,7 @@ def audit_facilities_dataset() -> Dict[str, Any]:
                 if is_same_name and f1["agency"] == f2["agency"]:
                     same_name_duplicates.append(item)
 
-    return {
+    result = {
         "status": "VERIFIED_VALID",
         "file_path": str(FACILITIES_CSV),
         "sha256": sha256_hash,
@@ -155,3 +169,7 @@ def audit_facilities_dataset() -> Dict[str, Any]:
         "indexing_convention": "Incident vertex ID = 0, Facility vertices = 1 through N",
         "facilities": parsed_facilities,
     }
+    with _AUDIT_LOCK:
+        _AUDIT_CACHE = result
+        _AUDIT_CACHE_SIG = sig
+    return result

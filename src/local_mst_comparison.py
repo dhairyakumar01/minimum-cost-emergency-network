@@ -150,9 +150,9 @@ def run_local_mst_comparison(
     edge_sets_identical = (prim_edge_keys == kruskal_edge_keys)
     differing_edges_count = len(prim_edge_keys.symmetric_difference(kruskal_edge_keys))
     
-    # Independent validation
-    prim_valid = (len(prim_tree) == target_edges and prim_weight > 0.0)
-    kruskal_valid = (len(kruskal_tree) == target_edges and kruskal_weight > 0.0)
+    # Independent validation (note: >= 0.0 allows valid zero-weight MSTs on duplicate coordinates)
+    prim_valid = (len(prim_tree) == target_edges and math.isfinite(prim_weight) and prim_weight >= 0.0)
+    kruskal_valid = (len(kruskal_tree) == target_edges and math.isfinite(kruskal_weight) and kruskal_weight >= 0.0)
     weight_agree = math.isclose(prim_weight, kruskal_weight, rel_tol=1e-7, abs_tol=1e-5)
     
     return {

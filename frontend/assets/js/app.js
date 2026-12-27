@@ -2133,7 +2133,7 @@
               <div class="ranked-rank" style="width:34px; height:34px; font-size:0.95rem; background:#f59e0b; color:#fff; border-color:#d97706;">#1</div>
               <div class="ranked-details" style="margin-left:0;">
                 <div class="ranked-name dispatch-hero-title" style="margin-bottom:2px; font-size:1.15rem;">${escapeHtml(fac.facility_name)}</div>
-                <div class="ranked-meta dispatch-hero-meta">ID: <code>${fac.facility_id}</code> &bull; ${vehicle} &bull; ${agencyLbl}</div>
+                <div class="ranked-meta dispatch-hero-meta">ID: <code>${escapeHtml(fac.facility_id)}</code> &bull; ${vehicle} &bull; ${agencyLbl}</div>
               </div>
             </div>
             <div class="dispatch-hero-grid">
@@ -2169,7 +2169,7 @@
               <div class="ranked-details">
                 <div style="font-size:0.72rem; font-weight:700; color:var(--text-muted); text-transform:uppercase;">#${fac.rank} Secondary Alternative</div>
                 <div class="ranked-name">${escapeHtml(fac.facility_name)}</div>
-                <div class="ranked-meta">ID: <code>${fac.facility_id}</code> &bull; ${vehicle} &bull; ${agencyLbl}</div>
+                <div class="ranked-meta">ID: <code>${escapeHtml(fac.facility_id)}</code> &bull; ${vehicle} &bull; ${agencyLbl}</div>
               </div>
             </div>
             <div class="ranked-metrics">
@@ -2201,7 +2201,7 @@
           <td><strong>#${fac.rank}</strong></td>
           <td>
             <strong>${escapeHtml(fac.facility_name)}</strong>
-            <div style="font-size:0.72rem; color:var(--text-muted); font-family:var(--font-mono);">${fac.facility_id}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted); font-family:var(--font-mono);">${escapeHtml(fac.facility_id)}</div>
           </td>
           <td><span class="badge ${badgeClass}">${agencyShort}</span></td>
           <td><strong>${Number(timeMin).toFixed(1)} min</strong> <span style="font-size:0.70rem; color:var(--text-muted);">(${timeSec}s)</span></td>
@@ -3441,6 +3441,10 @@
     }
 
     const valPassed = val?.validation_passed === true;
+    const candidateEdges = Number(val?.candidate_edge_count || 0);
+    const mstEdgesCount = Number(val?.kruskal_edge_count || val?.prim_edge_count || totalEdges || 0);
+    const nonTreeChords = candidateEdges > mstEdgesCount ? candidateEdges - mstEdgesCount : 0;
+    const chordsPhrase = nonTreeChords > 0 ? `across all ${nonTreeChords.toLocaleString()} non-tree cycle chords` : "on the saved MST results";
 
     list.innerHTML = `
       <li>
@@ -3453,10 +3457,10 @@
         <strong>Runtime Performance Ratio:</strong> Kruskal's algorithm achieved a median runtime of <strong>${kruskalMed ? kruskalMed.toFixed(4) : "--"} s</strong> versus Prim's <strong>${primMed ? primMed.toFixed(4) : "--"} s</strong>${speedup ? `, representing an empirical speedup of <strong>${speedup.toFixed(2)}×</strong>` : ""}.
       </li>
       <li>
-        <strong>Speedup Contributing Factor:</strong> Where Kruskal exhibits faster execution, <em>a likely contributor</em> is the efficiency of C-accelerated global edge sorting followed by near-linear component merging, compared to Prim's cut adjustments across 786,885 dense edges. This is identified as a likely contributor and is not presented as proven, because the runtime routines were not profiled at the micro-instruction level.
+        <strong>Speedup Contributing Factor:</strong> Where Kruskal exhibits faster execution, <em>a likely contributor</em> is the efficiency of C-accelerated global edge sorting followed by near-linear component merging, compared to Prim's cut adjustments across ${candidateEdges > 0 ? candidateEdges.toLocaleString() : "the"} dense edges. This is identified as a likely contributor and is not presented as proven, because the runtime routines were not profiled at the micro-instruction level.
       </li>
       <li>
-        <strong>Network Validation Status:</strong> Formal verification <strong>${valPassed ? "PASSED (100% Invariant Compliance)" : "COMPLETED"}</strong> with 0 cycle violations across all 785,631 fundamental cycle chords audited by the LCA verification oracle.
+        <strong>Network Validation Status:</strong> Formal verification <strong>${valPassed ? "PASSED (100% Invariant Compliance)" : "COMPLETED"}</strong> with 0 cycle violations ${chordsPhrase} recorded by the validation report.
       </li>
       <li>
         <strong>Spanning Edge Scale:</strong> Spanning edge lengths average <strong>${avgEdge.toFixed(4)} km</strong> across Bengaluru, ranging from a minimum of <strong>${minEdge.toFixed(4)} km</strong> (duplicate coordinate pair) to a maximum bottleneck edge of <strong>${maxEdge.toFixed(4)} km</strong>.

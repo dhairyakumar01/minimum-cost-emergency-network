@@ -6,7 +6,9 @@ dataset audit, geocoding candidates, benchmarks, and methodology manifest.
 """
 import io
 import json
+import math
 import os
+from pathlib import Path
 from flask import Blueprint, jsonify, request, Response
 
 from backend.services.audit_service import audit_facilities_dataset
@@ -56,8 +58,10 @@ def get_global_mst_canonical():
     try:
         mst_data = data_service.get_global_mst(algo=algo)
         return jsonify({"success": True, "data": mst_data}), 200
-    except Exception as e:
-        return jsonify({"success": False, "error": {"code": "MST_ERROR", "message": str(e)}}), 500
+    except ValueError as ve:
+        return jsonify({"success": False, "error": {"code": "INVALID_ALGORITHM", "message": str(ve)}}), 400
+    except Exception:
+        return jsonify({"success": False, "error": {"code": "MST_ERROR", "message": "An unexpected error occurred while loading global MST data."}}), 500
 
 
 @scenarios_bp.route("/geocode", methods=["GET"])
@@ -107,30 +111,39 @@ def geocode_query():
 @scenarios_bp.route("/scenarios", methods=["POST"])
 def create_scenario():
     """Create and trigger a new incident emergency simulation scenario."""
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        return jsonify({"success": False, "error": {"code": "INVALID_PAYLOAD", "message": "Request body must be a JSON object."}}), 400
     try:
         lat = float(data.get("incident_lat"))
         lon = float(data.get("incident_lon"))
+        if not (math.isfinite(lat) and math.isfinite(lon)):
+            raise ValueError("Coordinates must be finite numbers.")
     except (TypeError, ValueError):
-        return jsonify({"success": False, "error": {"code": "INVALID_COORDINATES", "message": "Numeric 'incident_lat' and 'incident_lon' are required."}}), 400
+        return jsonify({"success": False, "error": {"code": "INVALID_COORDINATES", "message": "Finite numeric 'incident_lat' and 'incident_lon' are required."}}), 400
 
     label = str(data.get("incident_label") or "Custom Incident Origin")
     agency = str(data.get("agency") or "hospital_clinic")
     incident_category = str(data.get("incident_category") or data.get("category") or "Medical Emergency")
     bypass_cache = bool(data.get("bypass_cache") or data.get("force_refresh") or False)
-    
+
     try:
         radius_km = float(data.get("radius_km", 5.0))
-        if radius_km < 0.5 or radius_km > 30.0:
-            return jsonify({"success": False, "error": {"code": "INVALID_RADIUS", "message": "radius_km must be between 0.5 and 30.0 km."}}), 400
-    except ValueError:
+        if not math.isfinite(radius_km) or radius_km < 0.5 or radius_km > 30.0:
+            return jsonify({"success": False, "error": {"code": "INVALID_RADIUS", "message": "radius_km must be a finite number between 0.5 and 30.0 km."}}), 400
+    except (TypeError, ValueError):
         return jsonify({"success": False, "error": {"code": "INVALID_RADIUS", "message": "radius_km must be a valid number."}}), 400
 
     opt_mode = str(data.get("optimization_mode") or "time").lower()
     if opt_mode not in ("time", "distance", "compromise"):
         opt_mode = "time"
 
-    k_param = int(data.get("k_param", 5))
+    try:
+        k_param = int(data.get("k_param", 5))
+    except (TypeError, ValueError):
+        return jsonify({"success": False, "error": {"code": "INVALID_K_PARAM", "message": "k_param must be an integer between 0 and 10."}}), 400
     k_param = max(0, min(10, k_param))
 
     algorithm = str(data.get("algorithm") or "auto").lower()
@@ -172,7 +185,30 @@ def create_scenario():
 
 @scenarios_bp.route("/scenarios/cache/clear", methods=["POST"])
 def clear_cache_endpoint():
-    """Explicitly invalidate and purge the scenario provenance cache."""
+    """Explicitly invalidate and purge the scenario provenance cache.
+
+    Protected by SCENARIO_ADMIN_TOKEN whenever configured, and blocked in
+    serverless production if no admin token is configured.
+    """
+    admin_token = os.getenv("SCENARIO_ADMIN_TOKEN")
+    is_serverless = bool(os.getenv("VERCEL") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+    provided_token = (
+        request.headers.get("X-Admin-Token")
+        or request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+    )
+    if admin_token:
+        import hmac
+        if not provided_token or not hmac.compare_digest(provided_token, admin_token):
+            return jsonify({
+                "success": False,
+                "error": {"code": "UNAUTHORIZED", "message": "Valid admin token required to clear scenario cache."},
+            }), 401
+    elif is_serverless:
+        return jsonify({
+            "success": False,
+            "error": {"code": "FORBIDDEN", "message": "Cache clearing is disabled in production without SCENARIO_ADMIN_TOKEN."},
+        }), 403
+
     deleted_count = clear_scenario_cache()
     return jsonify({
         "success": True,
@@ -303,36 +339,81 @@ def export_scenario(scenario_id):
 
 @scenarios_bp.route("/benchmarks", methods=["GET"])
 def get_algorithm_benchmarks():
-    """Return empirical runtime scalability benchmarks and complexity figures."""
+    """Return real empirical runtime benchmarks loaded from saved JSON artifacts.
+
+    Never fabricates intermediate curve points; reads results/benchmark.json and
+    results/scalability_results.json directly with full environment provenance.
+    """
+    results_dir = Path(__file__).resolve().parent.parent.parent / "results"
+    bench_path = results_dir / "benchmark.json"
+    scal_path = results_dir / "scalability_results.json"
+
+    bench_data = None
+    if bench_path.exists():
+        try:
+            bench_data = json.loads(bench_path.read_text(encoding="utf-8"))
+        except Exception:
+            bench_data = None
+
+    scal_data = None
+    if scal_path.exists():
+        try:
+            scal_data = json.loads(scal_path.read_text(encoding="utf-8"))
+        except Exception:
+            scal_data = None
+
+    if not bench_data and not scal_data:
+        return jsonify({
+            "success": False,
+            "error": {
+                "code": "BENCHMARKS_UNAVAILABLE",
+                "message": "Saved benchmark artifacts were not found. Run `python benchmark.py` to generate them.",
+            },
+        }), 404
+
+    k_med = bench_data["kruskal_seconds"]["median"] if bench_data else None
+    p_med = bench_data["prim_seconds"]["median"] if bench_data else None
+    speedup = round(p_med / k_med, 2) if (k_med and p_med and k_med > 0) else None
+
+    scalability_curve = []
+    if scal_data and isinstance(scal_data.get("summary"), list):
+        for row in scal_data["summary"]:
+            scalability_curve.append({
+                "nodes": row["vertices"],
+                "edges": row["candidate_edges"],
+                "kruskal_ms": round(row["kruskal_median_s"] * 1000.0, 2),
+                "prim_ms": round(row["prim_median_s"] * 1000.0, 2),
+                "mst_weight_km": row.get("mst_weight_km"),
+                "validation_passed": row.get("validation_passed"),
+            })
+
     return jsonify({
         "success": True,
         "data": {
+            "source_files": {
+                "benchmark_json": str(bench_path.name) if bench_data else None,
+                "scalability_results_json": str(scal_path.name) if scal_data else None,
+            },
             "environment": {
-                "python_version": "3.11.3",
-                "os": "Windows",
+                "python_version": bench_data.get("python") if bench_data else (scal_data.get("metadata", {}).get("python_version") if scal_data else None),
+                "platform": bench_data.get("platform") if bench_data else (scal_data.get("metadata", {}).get("platform") if scal_data else None),
                 "graph_model": "Complete Undirected Graph K_1255",
-                "total_vertices": 1255,
-                "total_edges": 786885,
+                "total_vertices": bench_data.get("node_count") if bench_data else 1255,
+                "total_edges": bench_data.get("candidate_edge_count") if bench_data else 786885,
+                "runs": bench_data.get("runs") if bench_data else None,
             },
+            "scalability_environment": scal_data.get("metadata") if scal_data else None,
             "benchmarks": {
-                "kruskal_median_runtime_sec": 1.5811,
-                "prim_median_runtime_sec": 5.0293,
-                "empirical_speedup": 3.18,
-                "sorting_algorithm": "Mergesort / Timsort",
-                "heap_algorithm": "Binary Min-Heap (heapq)",
-                "dsu_optimizations": "Union by Rank + Full Path Compression",
-                "lca_oracle_complexity": "O((V + E) log V)",
-                "lca_verified_chords": 785631,
-                "lca_violations_count": 0,
+                "kruskal_median_runtime_sec": k_med,
+                "prim_median_runtime_sec": p_med,
+                "empirical_speedup": speedup,
+                "sorting_algorithm": "Mergesort / Timsort (pandas sort_values kind='mergesort')",
+                "heap_algorithm": "Binary Min-Heap (Python heapq)",
+                "dsu_optimizations": "Union by Rank + Path Halving (src/mst_network.py) / Full Path Compression (backend/services/graph_engine.py)",
+                "lca_oracle_complexity": "O(V log V) preprocessing, O(log V) per query",
+                "note": "Timings come from separate saved runs on different machines (see environment and scalability_environment); do not mix them or treat them as universal claims.",
             },
-            "scalability_curve": [
-                {"nodes": 50, "edges": 1225, "kruskal_ms": 1.8, "prim_ms": 2.9},
-                {"nodes": 100, "edges": 4950, "kruskal_ms": 8.4, "prim_ms": 14.1},
-                {"nodes": 250, "edges": 31125, "kruskal_ms": 52.3, "prim_ms": 94.6},
-                {"nodes": 500, "edges": 124750, "kruskal_ms": 221.0, "prim_ms": 480.2},
-                {"nodes": 1000, "edges": 499500, "kruskal_ms": 978.5, "prim_ms": 2490.1},
-                {"nodes": 1255, "edges": 786885, "kruskal_ms": 1581.1, "prim_ms": 5029.3},
-            ]
+            "scalability_curve": scalability_curve,
         }
     }), 200
 
@@ -432,8 +513,9 @@ def get_methodology_manifest():
                 "road_duration": "deciseconds (1s = 10 ds)",
                 "road_distance": "decimetres (1m = 10 dm)",
             },
-            "fuel_cost_model": "Fixed Project Assumptions",
+            "fuel_cost_model": "Illustrative Project Assumptions (not verified official fleet rates)",
             "fuel_rates_per_km": ASSUMED_FUEL_RATES,
+            "fuel_rate_model_note": "Flask scenario API uses ASSUMED_FUEL_RATES (hospital_clinic: 12.50, police: 6.25, fire: 18.00 INR/km). The separate Streamlit module src/transportation_cost.py uses diesel-price-derived illustrative estimates (hospital: 12.50, police_station: 10.00, fire_station: 42.00 INR/km). See docs/transportation_cost_methodology.md.",
             "fuel_cost_formula": "Fuel Estimate = Agency Fuel Rate (INR/km) * Direct Road Distance (km)",
             "routing_engine": osrm_status,
             "optimization_modes": [

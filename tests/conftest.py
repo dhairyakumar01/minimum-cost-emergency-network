@@ -2,6 +2,12 @@ import pytest
 import pandas as pd
 from src.mst_network import build_complete_edges, prim_mst
 
+@pytest.fixture(autouse=True)
+def isolate_scenario_db(tmp_path, monkeypatch):
+    """Redirect scenario SQLite writes to a temp directory so pytest never mutates data/scenarios.db."""
+    monkeypatch.setenv("SCENARIO_DB_PATH", str(tmp_path / "test_scenarios.db"))
+
+
 @pytest.fixture
 def sample_facilities():
     data = {
